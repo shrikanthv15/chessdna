@@ -12,7 +12,7 @@ import ProgressView from "@/components/ProgressView";
 import Recommendations from "@/components/Recommendations";
 import SearchForm, { type SearchValues } from "@/components/SearchForm";
 import ThemeToggle from "@/components/ThemeToggle";
-import { getJobStatus, startAnalysis } from "@/lib/api";
+import { cancelJob, getJobStatus, startAnalysis } from "@/lib/api";
 import {
   formatPct,
   formatTimestamp,
@@ -130,6 +130,12 @@ export default function Home() {
           stopPolling();
           setError(status.error ?? "Analysis failed");
           setState("error");
+        } else if (status.status === "cancelled") {
+          // Cancelled from this tab (handleCancel) or elsewhere: the job
+          // is gone, so stop polling and return to the search form.
+          stopPolling();
+          setJobId(null);
+          setState("idle");
         }
       } catch (err) {
         // Transient poll failure — keep polling; surface only if it persists
@@ -142,6 +148,14 @@ export default function Home() {
   }
 
   function handleCancel() {
+    // Tell the backend to cancel the job — previously this only stopped
+    // polling locally while the job kept running and holding the engine,
+    // which is how invisible queue pile-ups happened.
+    if (jobId) {
+      void cancelJob(jobId).catch((err: unknown) => {
+        console.warn("Cancel request failed:", err);
+      });
+    }
     stopPolling();
     setJobId(null);
     setState("idle");
@@ -180,8 +194,6 @@ export default function Home() {
         <div className="flex items-center gap-2">
           <a
             href={TRAINER_URL}
-            target="_blank"
-            rel="noopener noreferrer"
             className="inline-flex items-center gap-1.5 rounded-lg border border-stone-300 bg-white px-3 py-2 text-sm font-medium text-stone-700 transition-colors hover:border-stone-400 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:border-zinc-700"
           >
             <BookOpen className="h-4 w-4" />
@@ -320,8 +332,6 @@ export default function Home() {
             {formatTimestamp(result.analyzed_at)} ·{" "}
             <a
               href={TRAINER_URL}
-              target="_blank"
-              rel="noopener noreferrer"
               className="text-emerald-700 hover:text-emerald-600 dark:text-emerald-400 dark:hover:text-emerald-300"
             >
               GothamChess Openings Trainer

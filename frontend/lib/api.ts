@@ -52,6 +52,13 @@ export function getJobStatus(jobId: string): Promise<StatusResponse> {
   return request<StatusResponse>(`/api/status/${encodeURIComponent(jobId)}`);
 }
 
+export function cancelJob(jobId: string): Promise<{ job_id: string; status: string }> {
+  return request<{ job_id: string; status: string }>(
+    `/api/cancel/${encodeURIComponent(jobId)}`,
+    { method: "POST" },
+  );
+}
+
 export function getCoaching(body: CoachRequest): Promise<CoachResponse> {
   return request<CoachResponse>("/api/coach", {
     method: "POST",

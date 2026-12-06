@@ -19,7 +19,7 @@ export interface AnalyzeResponse {
   status: "pending";
 }
 
-export type JobStatus = "pending" | "running" | "done" | "error";
+export type JobStatus = "pending" | "running" | "done" | "error" | "cancelled";
 
 export interface JobProgress {
   current: number;
