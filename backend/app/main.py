@@ -4,6 +4,8 @@ Endpoints:
     GET  /api/health          service + Stockfish status
     POST /api/analyze         start an analysis job (202 + job_id)
     GET  /api/status/{job_id} job progress and PlayerDNA result
+    GET  /api/jobs            list jobs (newest last) with owner + status
+    POST /api/cancel/{job_id} cancel a queued or running job
     POST /api/coach           coaching summary + checklist for a finished job
     POST /api/position        single-position eval + move classification
                               (sparring / play-with-bots; never uses the
@@ -18,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import subprocess
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Literal
@@ -125,9 +128,57 @@ async def analyze(request: AnalyzeRequest) -> dict[str, str]:
         "result": None,
         "error": None,
         "request": request.model_dump(),
+        "created_at": time.time(),
+        "cancelled": False,
     }
     asyncio.create_task(_run_job(job_id, request))
     return {"job_id": job_id, "status": "pending"}
+
+
+@app.get("/api/jobs")
+def list_jobs() -> dict[str, Any]:
+    """Lightweight job queue listing (newest last, capped at 50) so the
+    UI — and an operator — can see what is running, what is waiting,
+    and who each job belongs to. Results are never included."""
+    summaries = []
+    for job in list(jobs.values())[-50:]:
+        req = job.get("request", {})
+        summaries.append(
+            {
+                "job_id": job["job_id"],
+                "username": req.get("username"),
+                "platform": req.get("platform"),
+                "time_control": req.get("time_control"),
+                "game_count": req.get("game_count"),
+                "status": job["status"],
+                "message": job["progress"].get("message"),
+                "current": job["progress"].get("current", 0),
+                "total": job["progress"].get("total", 0),
+            }
+        )
+    return {"jobs": summaries}
+
+
+@app.post("/api/cancel/{job_id}")
+def cancel_job(job_id: str) -> dict[str, Any]:
+    """Cancel a queued or running job. A queued job never takes the
+    engine lock; a running job stops after its current game (at most
+    one game's analysis time) and is marked cancelled. Finished jobs
+    cannot be cancelled."""
+    job = jobs.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail=f"Unknown job_id: {job_id}")
+    if job["status"] in ("done", "error", "cancelled"):
+        return {"job_id": job_id, "status": job["status"]}
+    job["cancelled"] = True
+    if job["progress"].get("message") != "Cancelled.":
+        _set_progress(
+            job,
+            job["progress"].get("current", 0),
+            job["progress"].get("total", 0),
+            "Cancelling…",
+        )
+    return {"job_id": job_id, "status": "cancelling"}
 
 
 @app.get("/api/status/{job_id}")
@@ -169,16 +220,35 @@ async def _run_job(job_id: str, request: AnalyzeRequest) -> None:
         # is never silently missing.
         backfill_game_dates(games)
 
+        if job.get("cancelled"):
+            job["status"] = "cancelled"
+            _set_progress(job, 0, len(games), "Cancelled.")
+            return
+
         if _engine_lock.locked():
-            _set_progress(
-                job, 0, len(games),
-                "Waiting for the engine — another analysis is running…",
+            ahead = sum(
+                1
+                for other in jobs.values()
+                if other["job_id"] != job_id
+                and other.get("created_at", 0) < job.get("created_at", 0)
+                and other["status"] not in ("done", "error", "cancelled")
             )
+            waiting = (
+                "Waiting for the engine — you're next in line."
+                if ahead <= 1
+                else f"Waiting for the engine — you're #{ahead} in the queue."
+            )
+            _set_progress(job, 0, len(games), waiting)
         async with _engine_lock:
             _set_progress(job, 0, len(games), f"Analyzing game 0/{len(games)}…")
             analyses = await asyncio.to_thread(
                 _analyze_games, job, games, request.depth
             )
+
+        if job.get("cancelled"):
+            job["status"] = "cancelled"
+            _set_progress(job, len(games), len(games), "Cancelled.")
+            return
 
         _set_progress(job, len(games), len(games), "Building your Player DNA…")
         dna = build_player_dna(
@@ -216,6 +286,8 @@ def _analyze_games(
     results: list[dict[str, Any] | None] = [None] * len(games)
     if workers == 1 or len(games) == 1:
         for index, game in enumerate(games):
+            if job.get("cancelled"):
+                return [r for r in results if r is not None]
             _set_progress(
                 job, index, len(games), f"Analyzing game {index + 1}/{len(games)}…"
             )
@@ -233,6 +305,12 @@ def _analyze_games(
             _set_progress(
                 job, done, len(games), f"Analyzing game {done}/{len(games)}…"
             )
+            if job.get("cancelled"):
+                # Stop queueing new work; the pool's exit waits for the
+                # games already in flight (at most one game each).
+                for pending in futures:
+                    pending.cancel()
+                break
     return [r for r in results if r is not None]
 
 
