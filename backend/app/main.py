@@ -161,16 +161,21 @@ def list_jobs() -> dict[str, Any]:
 
 @app.post("/api/cancel/{job_id}")
 def cancel_job(job_id: str) -> dict[str, Any]:
-    """Cancel a queued or running job. A queued job never takes the
-    engine lock; a running job stops after its current game (at most
-    one game's analysis time) and is marked cancelled. Finished jobs
-    cannot be cancelled."""
+    """Cancel a queued or running job. A queued job is stopped at once
+    (its task is cancelled while it waits on the engine lock); a running
+    job stops after its current game (at most one game's analysis time)
+    and is marked cancelled. Finished jobs cannot be cancelled."""
     job = jobs.get(job_id)
     if job is None:
         raise HTTPException(status_code=404, detail=f"Unknown job_id: {job_id}")
     if job["status"] in ("done", "error", "cancelled"):
         return {"job_id": job_id, "status": job["status"]}
     job["cancelled"] = True
+    task = job.get("task")
+    if job.get("phase") == "waiting" and task is not None and not task.done():
+        # Wake the waiter now instead of leaving it parked in the queue
+        # until its turn comes; _run_job marks it cancelled.
+        task.cancel()
     if job["progress"].get("message") != "Cancelled.":
         _set_progress(
             job,
@@ -201,6 +206,11 @@ def _set_progress(job: dict[str, Any], current: int, total: int, message: str) -
 
 async def _run_job(job_id: str, request: AnalyzeRequest) -> None:
     job = jobs[job_id]
+    # The task handle + phase let POST /api/cancel stop a job that is
+    # still WAITING on the engine lock immediately, instead of leaving
+    # it parked in the queue until its turn comes.
+    job["task"] = asyncio.current_task()
+    job["phase"] = "fetching"
     try:
         job["status"] = "running"
         _set_progress(job, 0, 0, f"Fetching games for {request.username}…")
@@ -239,11 +249,23 @@ async def _run_job(job_id: str, request: AnalyzeRequest) -> None:
                 else f"Waiting for the engine — you're #{ahead} in the queue."
             )
             _set_progress(job, 0, len(games), waiting)
-        async with _engine_lock:
-            _set_progress(job, 0, len(games), f"Analyzing game 0/{len(games)}…")
-            analyses = await asyncio.to_thread(
-                _analyze_games, job, games, request.depth
-            )
+        job["phase"] = "waiting"
+        try:
+            async with _engine_lock:
+                job["phase"] = "analyzing"
+                _set_progress(job, 0, len(games), f"Analyzing game 0/{len(games)}…")
+                analyses = await asyncio.to_thread(
+                    _analyze_games, job, games, request.depth
+                )
+        except asyncio.CancelledError:
+            # Only a queued job's task is ever cancelled (see cancel_job);
+            # a running job stops via the flag instead. If the flag is
+            # set, this is our own cancellation — mark it and exit cleanly.
+            if job.get("cancelled"):
+                job["status"] = "cancelled"
+                _set_progress(job, len(games), len(games), "Cancelled.")
+                return
+            raise
 
         if job.get("cancelled"):
             job["status"] = "cancelled"
@@ -284,6 +306,10 @@ def _analyze_games(
         )
     workers = max(1, settings.ANALYZE_WORKERS)
     results: list[dict[str, Any] | None] = [None] * len(games)
+    if job.get("cancelled"):
+        # A job cancelled while queued reaches here only via the lock;
+        # never submit its games to the pool.
+        return []
     if workers == 1 or len(games) == 1:
         for index, game in enumerate(games):
             if job.get("cancelled"):

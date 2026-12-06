@@ -72,3 +72,43 @@ def test_cancel_finished_job_reports_status():
     assert resp.json()["status"] == "done"
     assert jobs["job-ddd"]["cancelled"] is False
     jobs.clear()
+
+
+class _FakeTask:
+    """Minimal stand-in for an asyncio Task: records cancel() calls."""
+
+    def __init__(self) -> None:
+        self.cancelled = False
+
+    def done(self) -> bool:
+        return False
+
+    def cancel(self) -> None:
+        self.cancelled = True
+
+
+def test_cancel_waiting_job_cancels_its_task_at_once():
+    jobs.clear()
+    job = _fake_job("job-eee", "someone-else", "running")
+    task = _FakeTask()
+    job["phase"] = "waiting"
+    job["task"] = task
+    resp = client.post("/api/cancel/job-eee")
+    assert resp.status_code == 200
+    assert task.cancelled is True
+    jobs.clear()
+
+
+def test_cancel_running_job_does_not_cancel_its_task():
+    jobs.clear()
+    job = _fake_job("job-fff", "someone-else", "running")
+    task = _FakeTask()
+    job["phase"] = "analyzing"
+    job["task"] = task
+    resp = client.post("/api/cancel/job-fff")
+    assert resp.status_code == 200
+    # A running job stops via the flag after its current game; killing
+    # its task mid-analysis would orphan the engine thread.
+    assert task.cancelled is False
+    assert jobs["job-fff"]["cancelled"] is True
+    jobs.clear()
